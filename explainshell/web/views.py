@@ -6,7 +6,7 @@ import urllib
 import markupsafe
 
 import cmarkgfm
-from flask import Blueprint, render_template, request, redirect
+from flask import Blueprint, jsonify, render_template, request, redirect
 
 import bashlex.errors
 
@@ -96,6 +96,19 @@ def inject_distros():
 @bp.route("/")
 def index():
     return render_template("index.html")
+
+
+@bp.route("/api/explain")
+def explain_json():
+    result = _build_explain_cmd_result()
+    if result["status"] != "success":
+        if "e" in result:
+            result["e"] = repr(result["e"])
+        return jsonify(result)
+
+    return jsonify(
+        {"matches": _merge_matches_with_help(result["matches"], result["helptext"])}
+    )
 
 
 debug_bp = Blueprint("manpage", __name__)
@@ -235,28 +248,68 @@ def explain_router(path):
 
 
 def _handle_explain_cmd(url_distro, url_release):
-    if not request.args.get("cmd", "").strip():
-        return redirect("/")
-    command = request.args["cmd"].strip()
-    command = command[:1000]
-    if "\n" in command:
+    result = _build_explain_cmd_result(url_distro, url_release)
+    if result["status"] != "success":
+        if result.get("error") == "missing cmd":
+            return redirect("/")
+        if result.get("error") == "missing man page":
+            return render_template(
+                "errors/missingmanpage.html", title="missing man page", e=result["e"]
+            )
+        if result.get("error") == "parsing error":
+            if "e" in result:
+                return render_template(
+                    "errors/parsingerror.html", title="parsing error!", e=result["e"]
+                )
+            return render_template(
+                "errors/error.html",
+                title="parsing error!",
+                message=result["message"],
+            )
         return render_template(
-            "errors/error.html", title="parsing error!", message="no newlines please"
+            "errors/error.html", title="error!", message=result["message"]
         )
+
+    return render_template(
+        "explain.html",
+        matches=result["matches"],
+        helptext=result["helptext"],
+        getargs=result["command"],
+        debug_info=result["debug_info"],
+        available_distros=result["available_distros"],
+    )
+
+
+def _build_explain_cmd_result(
+    url_distro: str | None = None, url_release: str | None = None
+) -> dict[str, object]:
+    if not request.args.get("cmd", "").strip():
+        return {
+            "status": "error",
+            "error": "missing cmd",
+            "message": "missing cmd",
+        }
+
+    command = request.args["cmd"].strip()[:1000]
+    if "\n" in command:
+        return {
+            "status": "error",
+            "error": "parsing error",
+            "message": "no newlines please",
+        }
 
     prefix = _explain_prefix(url_distro, url_release)
     if url_distro:
-        # Explicit URL distro — strict scoping, no fallback.
         distro, release = url_distro, url_release
         distro_preference = None
     else:
-        # No explicit distro — let the preference list drive lookups.
         distro, release = None, None
         distro_preference = sorted(
             get_cached_distros(),
             key=lambda dr: (dr[0] == "ubuntu", dr[1]),
             reverse=True,
         )
+
     try:
         matches, helptext, debug_info = explain_cmd(
             command,
@@ -267,33 +320,30 @@ def _handle_explain_cmd(url_distro, url_release):
             distro_preference=distro_preference,
         )
         helptext = [(render_markdown(text), id_) for text, id_ in helptext]
-
-        # Compute distros scoped to the matched commands (intersection).
-        cmd_names = [m["name"] for m in matches if "name" in m]
-        if cmd_names:
-            sets = [set(get_store().distros_for_name(n)) for n in cmd_names]
-            cmd_distros = sorted(sets[0].intersection(*sets[1:]))
-        else:
-            cmd_distros = list(get_cached_distros())
-
-        return render_template(
-            "explain.html",
-            matches=matches,
-            helptext=helptext,
-            getargs=command,
-            debug_info=debug_info,
-            available_distros=cmd_distros,
-        )
-
+        cmd_distros = _matched_command_distros(matches)
+        return {
+            "status": "success",
+            "command": command,
+            "matches": matches,
+            "helptext": helptext,
+            "debug_info": debug_info,
+            "available_distros": cmd_distros,
+        }
     except errors.ProgramDoesNotExist as error_msg:
-        return render_template(
-            "errors/missingmanpage.html", title="missing man page", e=error_msg
-        )
+        return {
+            "status": "error",
+            "error": "missing man page",
+            "message": "missing man page",
+            "e": error_msg,
+        }
     except bashlex.errors.ParsingError as error_msg:
         logger.warning("%r parsing error: %s", command, error_msg.message)
-        return render_template(
-            "errors/parsingerror.html", title="parsing error!", e=error_msg
-        )
+        return {
+            "status": "error",
+            "error": "parsing error",
+            "message": str(error_msg),
+            "e": error_msg,
+        }
     except NotImplementedError as error_msg:
         logger.warning("not implemented error trying to explain %r", command)
         msg = (
@@ -301,13 +351,44 @@ def _handle_explain_cmd(url_distro, url_release):
             f"<a href='https://github.com/idank/explainshell/issues'>report a "
             f"bug</a> to have this added, if one doesn't already exist."
         )
-
-        return render_template("errors/error.html", title="error!", message=msg)
+        return {
+            "status": "error",
+            "error": "not implemented",
+            "message": msg,
+            "e": error_msg,
+        }
     except Exception as error_msg:
         logger.error(error_msg)
         logger.error("uncaught exception trying to explain %r", command, exc_info=True)
-        msg = "something went wrong... this was logged and will be checked"
-        return render_template("errors/error.html", title="error!", message=msg)
+        return {
+            "status": "error",
+            "error": "error",
+            "message": "something went wrong... this was logged and will be checked",
+            "e": error_msg,
+        }
+
+
+def _matched_command_distros(matches: list[dict[str, object]]) -> list[tuple[str, str]]:
+    cmd_names = [m["name"] for m in matches if "name" in m]
+    if not cmd_names:
+        return list(get_cached_distros())
+
+    sets = [set(get_store().distros_for_name(name)) for name in cmd_names]
+    return sorted(sets[0].intersection(*sets[1:]))
+
+
+def _merge_matches_with_help(
+    matches: list[dict[str, object]], helptext: list[tuple[str, str]]
+) -> list[dict[str, object]]:
+    help_by_class = {help_class: help_html for help_html, help_class in helptext}
+    merged_matches = []
+    for match in matches:
+        merged = dict(match)
+        help_class = merged.pop("helpclass", "")
+        if help_class in help_by_class:
+            merged["helpHTML"] = help_by_class[help_class]
+        merged_matches.append(merged)
+    return merged_matches
 
 
 def _handle_explain_program(section, program, url_distro, url_release):

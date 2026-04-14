@@ -163,6 +163,60 @@ class TestExplainRouter(unittest.TestCase):
         self.assertNotIn(b"/explain/ubuntu/25.10/2/dup", rv.data)
 
 
+class TestExplainJsonRoute(unittest.TestCase):
+    def setUp(self):
+        self.app = create_app()
+        _use_store(self.app, create_test_store())
+        self.app.config["TESTING"] = True
+        self.client = self.app.test_client()
+
+    def test_api_explain_success_returns_legacy_matches(self):
+        rv = self.client.get("/api/explain?cmd=bar+-a")
+        self.assertEqual(rv.status_code, 200)
+        self.assertTrue(rv.is_json)
+
+        payload = rv.get_json()
+        self.assertIn("matches", payload)
+        self.assertTrue(payload["matches"])
+        self.assertTrue(any(m.get("name") == "bar" for m in payload["matches"]))
+        self.assertTrue(any("helpHTML" in m for m in payload["matches"]))
+        self.assertTrue(all("helpclass" not in m for m in payload["matches"]))
+
+    def test_api_explain_unknown_arg_keeps_unknown_class(self):
+        rv = self.client.get("/api/explain?cmd=bar+-Q")
+        self.assertEqual(rv.status_code, 200)
+
+        payload = rv.get_json()
+        self.assertTrue(any("unknown" in m["commandclass"] for m in payload["matches"]))
+
+    def test_api_explain_missing_manpage_returns_json_error(self):
+        rv = self.client.get("/api/explain?cmd=nosuchcmd")
+        self.assertEqual(rv.status_code, 200)
+        self.assertTrue(rv.is_json)
+
+        payload = rv.get_json()
+        self.assertNotEqual(payload["status"], "success")
+        self.assertIn("e", payload)
+
+    def test_api_explain_newline_returns_json_error(self):
+        rv = self.client.get("/api/explain", query_string={"cmd": "bar\n-a"})
+        self.assertEqual(rv.status_code, 200)
+        self.assertTrue(rv.is_json)
+
+        payload = rv.get_json()
+        self.assertNotEqual(payload["status"], "success")
+        self.assertEqual(payload["message"], "no newlines please")
+
+    def test_api_explain_missing_cmd_returns_json_error(self):
+        rv = self.client.get("/api/explain")
+        self.assertEqual(rv.status_code, 200)
+        self.assertTrue(rv.is_json)
+
+        payload = rv.get_json()
+        self.assertNotEqual(payload["status"], "success")
+        self.assertEqual(payload["message"], "missing cmd")
+
+
 class TestDistroFallback(unittest.TestCase):
     """Tests for cross-distro fallback when a manpage isn't in the preferred distro."""
 
